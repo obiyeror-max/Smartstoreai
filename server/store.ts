@@ -1,7 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { getSupabaseAdmin } from './supabaseClient.ts';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { getSupabaseAdmin, isSupabaseConfigured } from './supabaseClient.ts';
 import { syncWaitlistExcelFile } from './waitlistExcel.ts';
 import type { ChatHistoryTurn } from './ai.ts';
 import type {
@@ -22,6 +23,7 @@ import type {
   WaitlistEntry,
   WaitlistJoinResponse,
   WaitlistSummary,
+  WhatsAppCandidateOption,
 } from '../src/types.ts';
 
 interface StoredUserAccount {
@@ -38,6 +40,7 @@ export interface WhatsAppThreadState {
   phone: string;
   history: ChatHistoryTurn[];
   pendingConfirmation: PendingConfirmation | null;
+  pendingOptions: WhatsAppCandidateOption[];
   updatedAt: string;
 }
 
@@ -1017,7 +1020,9 @@ function rowToWaitlist(row: Record<string, unknown>): WaitlistEntry {
 
 class SmartStoreRepository {
   private state: DatabaseState;
-  private supabaseSeedPromise: Promise<void> | null = null;
+  private supabaseSeedPromise: Promise<boolean> | null = null;
+  private supabaseReady = false;
+  private supabaseIssue: string | null = null;
 
   constructor() {
     this.state = this.loadLocal();
@@ -1073,12 +1078,18 @@ class SmartStoreRepository {
     }
   }
 
-  private async ensureSupabaseSeeded(): Promise<void> {
+  private async ensureSupabaseSeeded(): Promise<boolean> {
     const sb = getSupabaseAdmin();
-    if (!sb) return;
+    if (!sb) {
+      this.supabaseReady = false;
+      this.supabaseIssue = null;
+      return false;
+    }
+    if (this.supabaseReady) {
+      return true;
+    }
     if (this.supabaseSeedPromise) {
-      await this.supabaseSeedPromise;
-      return;
+      return this.supabaseSeedPromise;
     }
 
     this.supabaseSeedPromise = (async () => {
@@ -1087,26 +1098,72 @@ class SmartStoreRepository {
         .select('id', { count: 'exact', head: true });
 
       if (error) {
-        console.error('Supabase shops check failed:', error.message);
-        throw new Error(`Supabase error: ${error.message}. Make sure you ran supabase/schema.sql.`);
+        this.supabaseIssue = `Supabase schema not ready (${error.message}). Run supabase/schema.sql in Supabase SQL Editor.`;
+        console.warn(this.supabaseIssue);
+        return false;
       }
 
       if ((count ?? 0) === 0) {
         const seed = createSeedState();
-        await sb.from('shops').upsert(seed.shops.map(shopToRow));
-        await sb.from('products').upsert(seed.products.map(productToRow));
-        await sb.from('staff').upsert(seed.staff.map(staffToRow));
-        await sb.from('purchases').upsert(seed.purchases.map(purchaseToRow));
-        await sb.from('stock_losses').upsert(seed.stockLosses.map(lossToRow));
-        await sb.from('staff_notifications').upsert(seed.notifications.map(notificationToRow));
-        await sb.from('activities').upsert(seed.activities.map(activityToRow));
-      }
-    })().catch((err) => {
-      this.supabaseSeedPromise = null;
-      throw err;
-    });
+        const seedSteps = [
+          await sb.from('shops').upsert(seed.shops.map(shopToRow)),
+          await sb.from('products').upsert(seed.products.map(productToRow)),
+          await sb.from('staff').upsert(seed.staff.map(staffToRow)),
+          await sb.from('purchases').upsert(seed.purchases.map(purchaseToRow)),
+          await sb.from('stock_losses').upsert(seed.stockLosses.map(lossToRow)),
+          await sb.from('staff_notifications').upsert(seed.notifications.map(notificationToRow)),
+          await sb.from('activities').upsert(seed.activities.map(activityToRow)),
+        ];
 
-    await this.supabaseSeedPromise;
+        const failed = seedSteps.find((step) => step.error);
+        if (failed?.error) {
+          const msg = failed.error.message;
+          this.supabaseIssue = msg.includes('schema cache') || msg.includes('does not exist')
+            ? 'Supabase tables not created yet. Run supabase/schema.sql in your Supabase SQL Editor.'
+            : `Supabase write blocked (${msg}). Ensure SUPABASE_SERVICE_ROLE_KEY is your service_role secret key.`;
+          console.warn(this.supabaseIssue);
+          return false;
+        }
+      }
+
+      this.supabaseReady = true;
+      this.supabaseIssue = null;
+      return true;
+    })()
+      .catch((err) => {
+        this.supabaseIssue = err instanceof Error ? err.message : 'Supabase connection failed.';
+        console.warn('Supabase seed/connect check failed:', this.supabaseIssue);
+        return false;
+      })
+      .finally(() => {
+        this.supabaseSeedPromise = null;
+      });
+
+    return this.supabaseSeedPromise;
+  }
+
+  private async getActiveSupabase(): Promise<SupabaseClient | null> {
+    const sb = getSupabaseAdmin();
+    if (!sb) return null;
+    const ready = await this.ensureSupabaseSeeded();
+    return ready ? sb : null;
+  }
+
+  public async getDatabaseStatus(): Promise<{
+    mode: 'supabase' | 'local';
+    configured: boolean;
+    issue: string | null;
+  }> {
+    const configured = isSupabaseConfigured();
+    if (!configured) {
+      return { mode: 'local', configured: false, issue: null };
+    }
+    const sb = await this.getActiveSupabase();
+    return {
+      mode: sb ? 'supabase' : 'local',
+      configured: true,
+      issue: this.supabaseIssue,
+    };
   }
 
   public normalizePhone(phone: string): string {
@@ -1133,9 +1190,8 @@ class SmartStoreRepository {
       createdAt: new Date().toISOString(),
     };
 
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
-      await this.ensureSupabaseSeeded();
       const { data: existing } = await sb
         .from('app_users')
         .select('id')
@@ -1181,11 +1237,10 @@ class SmartStoreRepository {
     password: string
   ): Promise<{ user?: AuthUser; error?: string }> {
     const cleanEmail = email.trim().toLowerCase();
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     let found: StoredUserAccount | undefined;
 
     if (sb) {
-      await this.ensureSupabaseSeeded();
       const { data } = await sb
         .from('app_users')
         .select('*')
@@ -1220,7 +1275,7 @@ class SmartStoreRepository {
   }
 
   public async getUserById(userId: string): Promise<AuthUser | undefined> {
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       const { data } = await sb.from('app_users').select('*').eq('id', userId).maybeSingle();
       if (!data) return undefined;
@@ -1244,11 +1299,10 @@ class SmartStoreRepository {
 
   // ---------- Shops ----------
   public async getAccessibleShops(userId?: string): Promise<Shop[]> {
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     let shops: Shop[];
 
     if (sb) {
-      await this.ensureSupabaseSeeded();
       const { data } = await sb.from('shops').select('*').order('created_at', { ascending: true });
       shops = (data || []).map((r) => rowToShop(r as Record<string, unknown>));
     } else {
@@ -1270,9 +1324,8 @@ class SmartStoreRepository {
   }
 
   public async getShopById(shopId: string): Promise<Shop | undefined> {
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
-      await this.ensureSupabaseSeeded();
       const { data } = await sb.from('shops').select('*').eq('id', shopId).maybeSingle();
       return data ? rowToShop(data as Record<string, unknown>) : undefined;
     }
@@ -1283,15 +1336,15 @@ class SmartStoreRepository {
     shopId?: string;
     phoneNumberId?: string;
     toBusinessPhone?: string;
+    fromPhone?: string;
   }): Promise<Shop | undefined> {
     if (params.shopId) {
       return this.getShopById(params.shopId);
     }
 
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     let shops: Shop[];
     if (sb) {
-      await this.ensureSupabaseSeeded();
       const { data } = await sb.from('shops').select('*');
       shops = (data || []).map((r) => rowToShop(r as Record<string, unknown>));
     } else {
@@ -1309,11 +1362,42 @@ class SmartStoreRepository {
       if (byPhone) return byPhone;
     }
 
-    // Fallback: if single default WHATSAPP_PHONE_NUMBER_ID matches or user only has 1 WhatsApp-connected shop
+    // Fallback 1: Meta default Phone Number ID env var
     if (params.phoneNumberId && process.env.WHATSAPP_PHONE_NUMBER_ID?.trim() === params.phoneNumberId) {
       const nonDemo = shops.find((s) => !s.isDemo && s.whatsappConnected);
       if (nonDemo) return nonDemo;
       return shops.find((s) => s.whatsappConnected);
+    }
+
+    // Fallback 2: Shared Twilio Sandbox routing — match the sender's registered staff phone to their shop
+    if (params.fromPhone) {
+      const fromKey = canonicalPhoneKey(params.fromPhone);
+      if (fromKey) {
+        let allStaff: StaffMember[];
+        if (sb) {
+          const { data: staffRows } = await sb.from('staff').select('*');
+          allStaff = (staffRows || []).map((r) => rowToStaff(r as Record<string, unknown>));
+        } else {
+          allStaff = this.state.staff;
+        }
+
+        const matchingShopIds = new Set(
+          allStaff
+            .filter((m) => m.active && canonicalPhoneKey(m.phone) === fromKey)
+            .map((m) => m.shopId)
+        );
+
+        const matchingShops = shops.filter((s) => matchingShopIds.has(s.id));
+        if (matchingShops.length > 0) {
+          matchingShops.sort((a, b) => {
+            const aDemo = a.isDemo ? 1 : 0;
+            const bDemo = b.isDemo ? 1 : 0;
+            if (aDemo !== bDemo) return aDemo - bDemo;
+            return (b.whatsappConnected ? 1 : 0) - (a.whatsappConnected ? 1 : 0);
+          });
+          return matchingShops[0];
+        }
+      }
     }
 
     return undefined;
@@ -1369,9 +1453,8 @@ class SmartStoreRepository {
       createdAt: now,
     };
 
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
-      await this.ensureSupabaseSeeded();
       await sb.from('shops').insert(shopToRow(shop));
       await sb.from('staff').insert(staffToRow(owner));
       await sb.from('activities').insert(activityToRow(activity));
@@ -1414,7 +1497,7 @@ class SmartStoreRepository {
       shop.planId = patch.planId;
     }
 
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       await sb.from('shops').update(shopToRow(shop)).eq('id', shopId);
     } else {
@@ -1427,9 +1510,8 @@ class SmartStoreRepository {
 
   // ---------- Products ----------
   public async getProductsForShop(shopId: string): Promise<Product[]> {
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
-      await this.ensureSupabaseSeeded();
       const { data } = await sb
         .from('products')
         .select('*')
@@ -1443,9 +1525,8 @@ class SmartStoreRepository {
   }
 
   public async getProductInShop(shopId: string, productId: string): Promise<Product | undefined> {
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
-      await this.ensureSupabaseSeeded();
       const { data } = await sb
         .from('products')
         .select('*')
@@ -1517,7 +1598,7 @@ class SmartStoreRepository {
       createdAt: now,
     };
 
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       await sb.from('products').insert(productToRow(product));
       await sb.from('activities').insert(activityToRow(activity));
@@ -1593,7 +1674,7 @@ class SmartStoreRepository {
       createdAt: now,
     };
 
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       await sb.from('products').insert(created.map(productToRow));
       await sb.from('activities').insert(activityToRow(activity));
@@ -1725,7 +1806,7 @@ class SmartStoreRepository {
       });
     }
 
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       await sb.from('products').update(productToRow(product)).eq('id', product.id).eq('shop_id', shopId);
       if (newActivities.length > 0) {
@@ -1774,7 +1855,7 @@ class SmartStoreRepository {
       createdAt: now,
     };
 
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       await sb.from('products').update(productToRow(product)).eq('id', product.id).eq('shop_id', shopId);
       await sb.from('activities').insert(activityToRow(activity));
@@ -1875,7 +1956,7 @@ class SmartStoreRepository {
       createdAt: now,
     };
 
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       await sb.from('products').update(productToRow(product)).eq('id', product.id).eq('shop_id', shopId);
       await sb.from('purchases').insert(purchaseToRow(purchase));
@@ -1970,7 +2051,7 @@ class SmartStoreRepository {
       };
     }
 
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       await sb.from('products').update(productToRow(product)).eq('id', product.id).eq('shop_id', shopId);
       if (loss) await sb.from('stock_losses').insert(lossToRow(loss));
@@ -2083,7 +2164,7 @@ class SmartStoreRepository {
       createdAt: now,
     };
 
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       if (updatedProducts.length > 0) {
         await sb.from('products').upsert(updatedProducts.map(productToRow));
@@ -2111,7 +2192,7 @@ class SmartStoreRepository {
   }
 
   public async deleteProduct(shopId: string, productId: string): Promise<boolean> {
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       const { data } = await sb
         .from('products')
@@ -2131,9 +2212,8 @@ class SmartStoreRepository {
 
   // ---------- Staff ----------
   public async getStaffForShop(shopId: string): Promise<StaffMember[]> {
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
-      await this.ensureSupabaseSeeded();
       const { data } = await sb.from('staff').select('*').eq('shop_id', shopId);
       return (data || []).map((r) => rowToStaff(r as Record<string, unknown>));
     }
@@ -2179,7 +2259,7 @@ class SmartStoreRepository {
       createdAt: now,
     };
 
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       await sb.from('staff').insert(staffToRow(member));
       await sb.from('activities').insert(activityToRow(activity));
@@ -2219,7 +2299,7 @@ class SmartStoreRepository {
       createdAt: new Date().toISOString(),
     };
 
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       await sb.from('staff').update(staffToRow(member)).eq('id', staffId).eq('shop_id', shopId);
       await sb.from('activities').insert(activityToRow(activity));
@@ -2235,9 +2315,8 @@ class SmartStoreRepository {
 
   // ---------- Activities, Notifications, Idempotency & WhatsApp Threads ----------
   public async getActivitiesForShop(shopId: string): Promise<ActivityLog[]> {
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
-      await this.ensureSupabaseSeeded();
       const { data } = await sb
         .from('activities')
         .select('*')
@@ -2252,7 +2331,7 @@ class SmartStoreRepository {
   }
 
   public async markNotificationsRead(shopId: string): Promise<void> {
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       await sb.from('staff_notifications').update({ read: true }).eq('shop_id', shopId);
       return;
@@ -2269,7 +2348,7 @@ class SmartStoreRepository {
       id: `act_${crypto.randomUUID().slice(0, 8)}`,
       createdAt: new Date().toISOString(),
     };
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       await sb.from('activities').insert(activityToRow(log));
     } else {
@@ -2283,7 +2362,7 @@ class SmartStoreRepository {
   }
 
   public async isMessageProcessed(messageId: string): Promise<boolean> {
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       const { data } = await sb
         .from('processed_messages')
@@ -2296,7 +2375,7 @@ class SmartStoreRepository {
   }
 
   public async markMessageProcessed(messageId: string): Promise<void> {
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       await sb.from('processed_messages').upsert({
         message_id: messageId,
@@ -2315,7 +2394,7 @@ class SmartStoreRepository {
 
   public async getWhatsAppThread(shopId: string, phone: string): Promise<WhatsAppThreadState> {
     const key = `${shopId}::${canonicalPhoneKey(phone) || normalizePhoneDisplay(phone)}`;
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       const { data } = await sb
         .from('whatsapp_threads')
@@ -2323,17 +2402,29 @@ class SmartStoreRepository {
         .eq('thread_key', key)
         .maybeSingle();
       if (data) {
+        const rawPending = data.pending_confirmation as
+          | (PendingConfirmation & { __type?: undefined })
+          | { __type: 'options'; options?: WhatsAppCandidateOption[] }
+          | null;
+
+        const isOptionsEnvelope =
+          rawPending && typeof rawPending === 'object' && rawPending.__type === 'options';
+
         return {
           threadKey: String(data.thread_key),
           shopId: String(data.shop_id),
           phone: String(data.phone),
           history: Array.isArray(data.history) ? (data.history as ChatHistoryTurn[]) : [],
-          pendingConfirmation: (data.pending_confirmation as PendingConfirmation) || null,
+          pendingConfirmation: isOptionsEnvelope ? null : (rawPending as PendingConfirmation | null),
+          pendingOptions: isOptionsEnvelope && Array.isArray(rawPending.options) ? rawPending.options : [],
           updatedAt: String(data.updated_at),
         };
       }
     } else if (this.state.whatsappThreads[key]) {
-      return this.state.whatsappThreads[key];
+      return {
+        ...this.state.whatsappThreads[key],
+        pendingOptions: this.state.whatsappThreads[key].pendingOptions || [],
+      };
     }
 
     return {
@@ -2342,6 +2433,7 @@ class SmartStoreRepository {
       phone: canonicalPhoneKey(phone) || normalizePhoneDisplay(phone),
       history: [],
       pendingConfirmation: null,
+      pendingOptions: [],
       updatedAt: new Date().toISOString(),
     };
   }
@@ -2349,21 +2441,32 @@ class SmartStoreRepository {
   public async saveWhatsAppThread(
     shopId: string,
     phone: string,
-    next: { history: ChatHistoryTurn[]; pendingConfirmation: PendingConfirmation | null }
+    next: {
+      history: ChatHistoryTurn[];
+      pendingConfirmation: PendingConfirmation | null;
+      pendingOptions?: WhatsAppCandidateOption[];
+    }
   ): Promise<void> {
     const canonical = canonicalPhoneKey(phone) || normalizePhoneDisplay(phone);
     const key = `${shopId}::${canonical}`;
     const trimmedHistory = next.history.slice(-8);
+    const pendingOptions = next.pendingOptions || [];
     const now = new Date().toISOString();
 
-    const sb = getSupabaseAdmin();
+    const serializedPending = next.pendingConfirmation
+      ? next.pendingConfirmation
+      : pendingOptions.length > 0
+      ? { __type: 'options', options: pendingOptions }
+      : null;
+
+    const sb = await this.getActiveSupabase();
     if (sb) {
       await sb.from('whatsapp_threads').upsert({
         thread_key: key,
         shop_id: shopId,
         phone: canonical,
         history: trimmedHistory,
-        pending_confirmation: next.pendingConfirmation,
+        pending_confirmation: serializedPending,
         updated_at: now,
       });
       return;
@@ -2375,6 +2478,7 @@ class SmartStoreRepository {
       phone: canonical,
       history: trimmedHistory,
       pendingConfirmation: next.pendingConfirmation,
+      pendingOptions,
       updatedAt: now,
     };
     this.persistLocal();
@@ -2385,7 +2489,7 @@ class SmartStoreRepository {
     const shop = await this.getShopById(shopId);
     if (!shop) return undefined;
 
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     const [allShops, products, staff, activities] = await Promise.all([
       this.getAccessibleShops(requesterUserId),
       this.getProductsForShop(shopId),
@@ -2497,7 +2601,7 @@ class SmartStoreRepository {
 
   // ---------- Waitlist ----------
   public async getWaitlistEntries(): Promise<WaitlistEntry[]> {
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       const { data } = await sb
         .from('waitlist')
@@ -2509,7 +2613,7 @@ class SmartStoreRepository {
   }
 
   public async getWaitlistSummary(): Promise<WaitlistSummary> {
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       const { count } = await sb.from('waitlist').select('id', { count: 'exact', head: true });
       return { totalCount: count ?? 0 };
@@ -2559,7 +2663,7 @@ class SmartStoreRepository {
       createdAt: new Date().toISOString(),
     };
 
-    const sb = getSupabaseAdmin();
+    const sb = await this.getActiveSupabase();
     if (sb) {
       await sb.from('waitlist').insert({
         id: entry.id,

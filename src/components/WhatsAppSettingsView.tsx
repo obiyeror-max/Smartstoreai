@@ -55,13 +55,12 @@ export function WhatsAppSettingsView({ shop, onRefresh }: WhatsAppSettingsViewPr
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
-  const [copiedUrl, setCopiedUrl] = useState(false);
+  const [copiedTarget, setCopiedTarget] = useState<'twilio' | 'meta' | null>(null);
   const [health, setHealth] = useState<HealthStatusResponse | null>(null);
 
-  const webhookUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/api/whatsapp/webhook`
-      : '/api/whatsapp/webhook';
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const twilioWebhookUrl = `${origin}/api/whatsapp/twilio`;
+  const metaWebhookUrl = `${origin}/api/whatsapp/webhook`;
 
   useEffect(() => {
     setWhatsappNumber(shop.whatsappNumber);
@@ -120,25 +119,25 @@ export function WhatsAppSettingsView({ shop, onRefresh }: WhatsAppSettingsViewPr
     }
   }
 
-  function copyWebhookUrl() {
+  function copyWebhookUrl(target: 'twilio' | 'meta', url: string) {
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      void navigator.clipboard.writeText(webhookUrl);
-      setCopiedUrl(true);
-      setTimeout(() => setCopiedUrl(false), 2000);
+      void navigator.clipboard.writeText(url);
+      setCopiedTarget(target);
+      setTimeout(() => setCopiedTarget(null), 2000);
     }
   }
 
   return (
     <div className="space-y-8">
-      {/* WhatsApp Cloud API & Sandbox Connection */}
+      {/* WhatsApp Connection */}
       <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <h2 className="text-base font-semibold text-slate-900">
-              WhatsApp Business Cloud API connection
+              WhatsApp connection (Twilio Sandbox &amp; Meta Cloud API)
             </h2>
             <p className="mt-1 text-xs text-slate-500">
-              Live Meta WhatsApp Cloud API webhooks and the in-app simulator run on the exact same AI handler and shop database.
+              Connect via Twilio WhatsApp Sandbox in 5 minutes or Meta Cloud API — both route directly to this shop&apos;s staff &amp; product database.
             </p>
           </div>
           <button
@@ -175,7 +174,7 @@ export function WhatsAppSettingsView({ shop, onRefresh }: WhatsAppSettingsViewPr
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Shop WhatsApp Business number
+                Shop WhatsApp number (optional for Twilio Sandbox)
               </label>
               <input
                 type="text"
@@ -188,7 +187,7 @@ export function WhatsAppSettingsView({ shop, onRefresh }: WhatsAppSettingsViewPr
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Meta Phone Number ID (from Meta Developer Dashboard)
+                Meta Phone Number ID (only if using Meta direct)
               </label>
               <input
                 type="text"
@@ -200,35 +199,60 @@ export function WhatsAppSettingsView({ shop, onRefresh }: WhatsAppSettingsViewPr
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Meta Webhook Callback URL (GET &amp; POST)
+                Twilio Webhook URL (paste into Twilio &ldquo;When a message comes in&rdquo;)
               </label>
               <div className="flex items-center gap-2">
                 <div className="flex-1 min-w-0 flex items-center gap-2 px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono text-slate-700">
-                  <Globe className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                  <span className="truncate">{webhookUrl}</span>
+                  <Globe className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span className="truncate">{twilioWebhookUrl}</span>
                 </div>
                 <button
                   type="button"
-                  onClick={copyWebhookUrl}
+                  onClick={() => copyWebhookUrl('twilio', twilioWebhookUrl)}
                   className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Copy className="w-3.5 h-3.5" />
-                  {copiedUrl ? 'Copied' : 'Copy URL'}
+                  {copiedTarget === 'twilio' ? 'Copied' : 'Copy'}
                 </button>
               </div>
             </div>
 
-            <div className="flex items-center justify-between md:justify-end gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Meta Cloud API Webhook URL (GET &amp; POST)
+              </label>
+              <div className="flex items-center gap-2">
+                <div className="flex-1 min-w-0 flex items-center gap-2 px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono text-slate-700">
+                  <Globe className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span className="truncate">{metaWebhookUrl}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => copyWebhookUrl('meta', metaWebhookUrl)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  {copiedTarget === 'meta' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 pt-1">
+            <p className="text-[11px] text-slate-500">
+              Twilio Sandbox tip: Register your own phone number in <strong>Staff &amp; permissions</strong> so Sabi AI automatically matches your messages to this shop.
+            </p>
+            <div className="flex items-center gap-3 shrink-0">
               {savedNotice && <p className="text-xs text-emerald-700">{savedNotice}</p>}
               <button
                 type="submit"
                 disabled={saving}
                 className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                {saving ? 'Saving...' : 'Save WhatsApp Settings'}
+                {saving ? 'Saving...' : 'Save Settings'}
               </button>
             </div>
           </div>
@@ -255,13 +279,15 @@ export function WhatsAppSettingsView({ shop, onRefresh }: WhatsAppSettingsViewPr
               <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
               <div>
                 <p className="font-semibold text-slate-900">
-                  {health.whatsapp.verifyTokenConfigured && health.whatsapp.accessTokenConfigured
+                  {health.whatsapp.twilioConfigured
+                    ? 'Twilio WhatsApp Ready'
+                    : health.whatsapp.verifyTokenConfigured && health.whatsapp.accessTokenConfigured
                     ? 'Meta Cloud API Ready'
-                    : 'Meta Cloud API Pending Env'}
+                    : 'Twilio Endpoint Live'}
                 </p>
                 <p className="text-slate-500 mt-0.5">
-                  Verify token: {health.whatsapp.verifyTokenConfigured ? 'Set' : 'Missing'} · Outbound
-                  send: {health.whatsapp.accessTokenConfigured ? 'Set' : 'Missing'}
+                  Twilio signature check: {health.whatsapp.twilioAuthEnforced ? 'Enforced' : 'Optional'} ·
+                  Voice media: {health.whatsapp.twilioConfigured ? 'Ready' : 'Add SID & Token'}
                 </p>
               </div>
             </div>

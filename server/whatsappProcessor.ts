@@ -66,11 +66,12 @@ export async function processIncomingWhatsAppEvent(
     };
   }
 
-  // 2. Resolve Shop boundary (shopId, Meta phoneNumberId, or business WhatsApp number)
+  // 2. Resolve Shop boundary (shopId, Meta phoneNumberId, business number, or Twilio Sandbox staff phone)
   const shop = await store.getShopByWhatsappIdentity({
     shopId: payload.shopId,
     phoneNumberId: payload.phoneNumberId,
     toBusinessPhone: payload.toBusinessPhone,
+    fromPhone: payload.fromPhone,
   });
 
   if (!shop) {
@@ -163,6 +164,14 @@ export async function processIncomingWhatsAppEvent(
 
   if (!resolvedSelectedProductId && interactiveId.startsWith('pick:')) {
     resolvedSelectedProductId = interactiveId.slice('pick:'.length);
+  }
+
+  // Support plain-text numeric replies (e.g. "1", "2") from Twilio / WhatsApp text
+  if (!resolvedSelectedProductId && thread.pendingOptions.length > 0 && /^[1-9]\d*$/.test(trimmedText)) {
+    const choiceIndex = Number(trimmedText) - 1;
+    if (choiceIndex >= 0 && choiceIndex < thread.pendingOptions.length) {
+      resolvedSelectedProductId = thread.pendingOptions[choiceIndex].productId;
+    }
   }
 
   // 4. Handle explicit confirmation of a pending price/stock change
@@ -478,6 +487,7 @@ export async function processIncomingWhatsAppEvent(
       { role: 'assistant', text: aiResult.replyText },
     ],
     pendingConfirmation: null,
+    pendingOptions: options || [],
   });
 
   return {

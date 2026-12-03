@@ -34,6 +34,8 @@ export interface HealthStatusResponse {
     audioModel: string;
   };
   whatsapp: {
+    twilioConfigured: boolean;
+    twilioAuthEnforced: boolean;
     accessTokenConfigured: boolean;
     verifyTokenConfigured: boolean;
     appSecretConfigured: boolean;

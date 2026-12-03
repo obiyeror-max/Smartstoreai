@@ -2,7 +2,6 @@ import crypto from 'crypto';
 import express from 'express';
 import type { Request, Response } from 'express';
 import { store } from './store.ts';
-import { isSupabaseConfigured } from './supabaseClient.ts';
 import {
   downloadMetaMediaAsBase64,
   getMetaWhatsAppReadiness,
@@ -11,6 +10,15 @@ import {
   verifyMetaSignature,
   verifyWebhookChallenge,
 } from './metaWhatsapp.ts';
+import {
+  buildTwimlMessageXml,
+  downloadTwilioMediaAsBase64,
+  formatTwilioReplyText,
+  getTwilioReadiness,
+  isTwilioWebhookBody,
+  stripWhatsappPrefix,
+  verifyTwilioSignature,
+} from './twilioWhatsapp.ts';
 import { processIncomingWhatsAppEvent } from './whatsappProcessor.ts';
 import { getActiveAiInfo, transcribeVoiceNote } from './ai.ts';
 import { generateWaitlistExcelBuffer } from './waitlistExcel.ts';
@@ -110,6 +118,7 @@ async function authorizeShopAccess(req: Request, res: Response, shopId: string) 
 
 export function createApiApp() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(
     express.json({
       limit: '10mb',
@@ -118,17 +127,24 @@ export function createApiApp() {
       },
     })
   );
+  app.use(express.urlencoded({ extended: false, limit: '2mb' }));
 
-  // Health, Database, AI & Meta WhatsApp readiness endpoint (booleans only — no secrets)
+  // Health, Database, AI & WhatsApp readiness endpoint (booleans only — no secrets)
   app.get('/api/health', async (_req, res) => {
-    const ai = await getActiveAiInfo();
-    const whatsapp = getMetaWhatsAppReadiness();
+    const [ai, db] = await Promise.all([getActiveAiInfo(), store.getDatabaseStatus()]);
+    const meta = getMetaWhatsAppReadiness();
+    const twilio = getTwilioReadiness();
     res.json({
       ok: true,
       service: 'Sabi AI',
-      database: isSupabaseConfigured() ? 'supabase' : 'local',
+      database: db.mode,
+      databaseConfigured: db.configured,
+      databaseIssue: db.issue,
       ai,
-      whatsapp,
+      whatsapp: {
+        ...twilio,
+        ...meta,
+      },
     });
   });
 
@@ -701,6 +717,103 @@ export function createApiApp() {
     res.json({ member: updated });
   });
 
+  async function handleTwilioWebhook(req: Request, res: Response) {
+    try {
+      const sigCheck = verifyTwilioSignature(req, req.header('x-twilio-signature'));
+      if (!sigCheck.valid) {
+        res.status(403).type('text/plain').send('Invalid Twilio signature.');
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, string | undefined>;
+      const fromPhone = stripWhatsappPrefix(body.From);
+      const toBusinessPhone = stripWhatsappPrefix(body.To);
+      const messageId = String(body.MessageSid || body.SmsMessageSid || `twilio.${Date.now()}`);
+      let messageText = String(body.Body || '').trim();
+      const numMedia = Number(body.NumMedia || '0');
+      const mediaUrl = body.MediaUrl0;
+      const mediaType = body.MediaContentType0 || '';
+
+      if (!fromPhone) {
+        res.status(400).type('text/plain').send('Missing From phone number.');
+        return;
+      }
+
+      if (numMedia > 0 && mediaUrl) {
+        if (mediaType.toLowerCase().startsWith('audio/')) {
+          const media = await downloadTwilioMediaAsBase64(mediaUrl, mediaType);
+          if (!media) {
+            res
+              .status(200)
+              .type('text/xml')
+              .send(
+                buildTwimlMessageXml(
+                  'To transcribe WhatsApp voice notes via Twilio, make sure TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN are set in your server environment variables. For now, please type your question.'
+                )
+              );
+            return;
+          }
+          const transcript = await transcribeVoiceNote(media.base64, media.mimeType);
+          if (!transcript) {
+            res
+              .status(200)
+              .type('text/xml')
+              .send(
+                buildTwimlMessageXml(
+                  'I could not hear that voice note clearly. Please try again or type the product name.'
+                )
+              );
+            return;
+          }
+          messageText = transcript;
+        } else if (!messageText) {
+          res
+            .status(200)
+            .type('text/xml')
+            .send(
+              buildTwimlMessageXml(
+                'Sabi AI currently reads text messages and WhatsApp voice notes. Please type your product question or send a voice note.'
+              )
+            );
+          return;
+        }
+      }
+
+      if (!messageText) {
+        res.status(200).type('text/xml').send(buildTwimlMessageXml());
+        return;
+      }
+
+      const result = await processIncomingWhatsAppEvent({
+        messageId,
+        toBusinessPhone,
+        fromPhone,
+        messageText,
+      });
+
+      if (result.status === 'duplicate') {
+        res.status(200).type('text/xml').send(buildTwimlMessageXml());
+        return;
+      }
+
+      const formatted = formatTwilioReplyText(result.replyText, result.options);
+      res.status(200).type('text/xml').send(buildTwimlMessageXml(formatted));
+    } catch (err) {
+      console.error('Twilio WhatsApp webhook error:', err);
+      res
+        .status(200)
+        .type('text/xml')
+        .send(
+          buildTwimlMessageXml(
+            'Sorry, Sabi AI encountered a temporary issue processing that message. Please try again.'
+          )
+        );
+    }
+  }
+
+  // Dedicated Twilio WhatsApp Sandbox & Production Webhook (POST application/x-www-form-urlencoded)
+  app.post('/api/whatsapp/twilio', handleTwilioWebhook);
+
   // Meta WhatsApp Webhook Verification Handshake (GET)
   app.get('/api/whatsapp/webhook', (req, res) => {
     const mode = typeof req.query['hub.mode'] === 'string' ? req.query['hub.mode'] : undefined;
@@ -720,9 +833,15 @@ export function createApiApp() {
     res.status(200).type('text/plain').send(verified.challenge);
   });
 
-  // Dual WhatsApp Business Cloud API + Simulator Webhook (POST)
+  // Dual WhatsApp Business Cloud API + Twilio + Simulator Webhook (POST)
   app.post('/api/whatsapp/webhook', async (req: RequestWithRawBody, res) => {
     try {
+      // Branch 0: Twilio WhatsApp form-urlencoded webhook
+      if (isTwilioWebhookBody(req.body)) {
+        await handleTwilioWebhook(req, res);
+        return;
+      }
+
       // Branch 1: Real Meta WhatsApp Cloud API payload
       if (req.body && req.body.object === 'whatsapp_business_account') {
         const sigCheck = verifyMetaSignature(req.rawBody, req.header('x-hub-signature-256'));
